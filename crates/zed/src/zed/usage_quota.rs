@@ -107,3 +107,82 @@ mod tests {
         assert!(parse_limits(&json!({"result":{"rateLimits":{"primary":{"usedPercent":101,"windowDurationMins":300},"secondary":null}}})).is_empty());
     }
 }
+
+use gpui::{App, Context, IntoElement, Render, SharedString, Task, Window};
+use ui::{Button, Tooltip, prelude::*};
+use workspace::{HideStatusItem, ItemHandle, StatusItemView};
+
+pub struct UsageIndicator {
+    quotas: Vec<Quota>,
+    error: Option<String>,
+    refreshing: bool,
+    _poll: Task<()>,
+}
+
+impl UsageIndicator {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let executor = cx.background_executor().clone();
+        let poll = cx.spawn(async move |this, cx| {
+            loop {
+                let result = executor.spawn(async { read_codex() }).await;
+                if this.update(cx, |this, cx| {
+                    this.apply(result);
+                    cx.notify();
+                }).is_err() { break; }
+                executor.timer(Duration::from_secs(60)).await;
+                if this.update(cx, |_, _| {}).is_err() { break; }
+            }
+        });
+        Self { quotas: Vec::new(), error: None, refreshing: false, _poll: poll }
+    }
+
+    fn apply(&mut self, result: Result<Vec<Quota>, String>) {
+        match result {
+            Ok(quotas) => { self.quotas = quotas; self.error = None; }
+            Err(error) => { self.error = Some(error); }
+        }
+        self.refreshing = false;
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.refreshing { return; }
+        self.refreshing = true;
+        let executor = cx.background_executor().clone();
+        // Replacing the polling task cancels its next scheduled refresh.
+        self._poll = cx.spawn(async move |this, cx| {
+            loop {
+                let result = executor.spawn(async { read_codex() }).await;
+                if this.update(cx, |this, cx| {
+                    this.apply(result);
+                    cx.notify();
+                }).is_err() { break; }
+                executor.timer(Duration::from_secs(60)).await;
+                if this.update(cx, |_, _| {}).is_err() { break; }
+            }
+        });
+        cx.notify();
+    }
+}
+
+impl Render for UsageIndicator {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = if self.quotas.is_empty() {
+            if self.error.is_some() { "Codex: unavailable".to_owned() } else { "Codex: …".to_owned() }
+        } else {
+            format!("Codex {}{}", self.quotas.iter().map(Quota::label).collect::<Vec<_>>().join(" · "),
+                if self.error.is_some() { " (stale)" } else { "" })
+        };
+        let details: SharedString = format!("{}{}\nClick to refresh",
+            self.quotas.iter().map(Quota::detail).collect::<Vec<_>>().join("\n"),
+            self.error.as_ref().map(|error| format!("\n{error}")).unwrap_or_default()).into();
+        Button::new("agent-usage-quota", label)
+            .label_size(LabelSize::Small)
+            .tooltip(Tooltip::text(details))
+            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
+    }
+}
+
+impl StatusItemView for UsageIndicator {
+    fn set_active_pane_item(&mut self, _: Option<&dyn ItemHandle>, _: &mut Window, _: &mut Context<Self>) {}
+    fn hide_setting(&self, _: &App) -> Option<HideStatusItem> { None }
+}
