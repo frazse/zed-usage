@@ -629,7 +629,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         let git_blame_status = cx.new(|_| git_ui::GitBlameStatus::default());
         let merge_conflict_indicator =
             cx.new(|cx| git_ui::MergeConflictIndicator::new(workspace, cx));
-        let usage_indicator = cx.new(usage_quota::UsageIndicator::new);
+        let usage_indicator = cx.new(|cx| usage_quota::UsageIndicator::new(workspace_handle.downgrade(), cx));
         workspace.status_bar().update(cx, |status_bar, cx| {
             status_bar.add_right_item(usage_indicator, window, cx);
             status_bar.add_left_item(search_button, window, cx);
