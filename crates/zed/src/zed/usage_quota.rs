@@ -56,7 +56,11 @@ impl Quota {
         match self.resets_at {
             Some(reset) => {
                 let left = reset.saturating_sub(now);
-                format!("{} · resets in {}h {}m", self.label(), left / 3600, (left % 3600) / 60)
+                if reset <= now {
+                    format!("{} · reported reset passed; refresh required", self.label())
+                } else {
+                    format!("{} · resets in {}h {}m", self.label(), left / 3600, (left % 3600) / 60)
+                }
             }
             None => self.label(),
         }
@@ -147,6 +151,19 @@ mod tests {
         assert_eq!(groups[1].quotas[1].resets_at, None);
     }
     #[test]
+    fn keeps_last_codex_snapshot_after_disconnect_and_recovers() {
+        let mut snapshot = CodexSnapshot::default();
+        snapshot.apply(Ok(vec![Quota { minutes: 300, remaining: 78.0, resets_at: None }]));
+        let timestamp = snapshot.last_updated;
+        snapshot.apply(Err("Open a Codex ACP thread to connect".into()));
+        assert_eq!(snapshot.label(), "Codex 5h: 78% (cached)");
+        assert_eq!(snapshot.last_updated, timestamp);
+        assert!(snapshot.details().contains("Last successful fetch"));
+        snapshot.apply(Ok(vec![Quota { minutes: 300, remaining: 65.0, resets_at: None }]));
+        assert_eq!(snapshot.label(), "Codex 5h: 65%");
+    }
+
+    #[test]
     fn missing_or_invalid_is_not_full_quota() {
         assert!(parse_limits(&json!({"pools":[{"poolId":"codex","meters":[{"usedPercent":101,"window":"PT5H"}]}]})).is_empty());
     }
@@ -156,10 +173,54 @@ use gpui::{App, Context, IntoElement, Render, SharedString, Task, WeakEntity, Wi
 use ui::{Button, Tooltip, prelude::*};
 use workspace::{HideStatusItem, ItemHandle, StatusItemView, Workspace};
 
+// Keep the last successful observation independently of the selected ACP thread.
+#[derive(Default)]
+struct CodexSnapshot {
+    quotas: Vec<Quota>,
+    last_updated: Option<SystemTime>,
+    error: Option<String>,
+}
+
+impl CodexSnapshot {
+    fn apply(&mut self, result: Result<Vec<Quota>, String>) {
+        match result {
+            Ok(quotas) => {
+                self.quotas = quotas;
+                self.last_updated = Some(SystemTime::now());
+                self.error = None;
+            }
+            Err(error) => {
+                // A disconnected or temporarily unavailable agent does not mean
+                // the previous quota vanished. Never invent a refreshed balance.
+                self.error = Some(error);
+            }
+        }
+    }
+
+    fn label(&self) -> String {
+        if self.quotas.is_empty() {
+            return if self.error.is_some() { "Codex: unavailable".into() } else { "Codex: …".into() };
+        }
+        let expired = self.quotas.iter().any(|q| q.resets_at.is_some_and(|reset| {
+            reset <= SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+        }));
+        format!("Codex {}{}", self.quotas.iter().map(Quota::label).collect::<Vec<_>>().join(" · "),
+            if self.error.is_some() || expired { " (cached)" } else { "" })
+    }
+
+    fn details(&self) -> String {
+        let age = self.last_updated.and_then(|time| time.elapsed().ok()).map(|age| {
+            format!("\nLast successful fetch: {}m {}s ago", age.as_secs() / 60, age.as_secs() % 60)
+        }).unwrap_or_default();
+        let error = self.error.as_ref().map(|error| format!("\n{error}\nShowing last known values if available.")).unwrap_or_default();
+        format!("{}{}{}\nClick to refresh",
+            self.quotas.iter().map(Quota::detail).collect::<Vec<_>>().join("\n"), age, error)
+    }
+}
+
 pub struct UsageIndicator {
     workspace: WeakEntity<Workspace>,
-    quotas: Vec<Quota>,
-    error: Option<String>,
+    codex: CodexSnapshot,
     agy_groups: Vec<UsageGroup>,
     agy_error: Option<String>,
     refreshing: bool,
@@ -169,7 +230,7 @@ pub struct UsageIndicator {
 impl UsageIndicator {
     pub fn new(workspace: WeakEntity<Workspace>, cx: &mut Context<Self>) -> Self {
         let poll = Self::poll(workspace.clone(), cx);
-        Self { workspace, quotas: Vec::new(), error: None, agy_groups: Vec::new(), agy_error: None, refreshing: true, _poll: poll }
+        Self { workspace, codex: CodexSnapshot::default(), agy_groups: Vec::new(), agy_error: None, refreshing: true, _poll: poll }
     }
 
     fn poll(workspace: WeakEntity<Workspace>, cx: &mut Context<Self>) -> Task<()> {
@@ -213,10 +274,7 @@ impl UsageIndicator {
     }
 
     fn apply(&mut self, result: Result<Vec<Quota>, String>) {
-        match result {
-            Ok(quotas) => { self.quotas = quotas; self.error = None; }
-            Err(error) => { self.quotas.clear(); self.error = Some(error); }
-        }
+        self.codex.apply(result);
         self.refreshing = false;
     }
 
@@ -230,15 +288,8 @@ impl UsageIndicator {
 
 impl Render for UsageIndicator {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = if self.quotas.is_empty() {
-            if self.error.is_some() { "Codex: unavailable".to_owned() } else { "Codex: …".to_owned() }
-        } else {
-            format!("Codex {}{}", self.quotas.iter().map(Quota::label).collect::<Vec<_>>().join(" · "),
-                if self.error.is_some() { " (stale)" } else { "" })
-        };
-        let details: SharedString = format!("{}{}\nClick to refresh",
-            self.quotas.iter().map(Quota::detail).collect::<Vec<_>>().join("\n"),
-            self.error.as_ref().map(|error| format!("\n{error}")).unwrap_or_default()).into();
+        let label = self.codex.label();
+        let details: SharedString = self.codex.details().into();
         let agy_label = if self.agy_groups.is_empty() {
             if self.agy_error.is_some() { "AGY: unavailable".to_owned() } else { "AGY: …".to_owned() }
         } else {
