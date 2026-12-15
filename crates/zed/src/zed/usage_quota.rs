@@ -205,6 +205,7 @@ impl UsageIndicator {
         let executor = cx.background_executor().clone();
         let poll = cx.spawn(async move |this, cx| {
             loop {
+                if this.update(cx, |this, _| { this.refreshing = true; }).is_err() { break; }
                 let result = executor.spawn(async { read_codex() }).await;
                 let agy = executor.spawn(async { read_antigravity() }).await;
                 if this.update(cx, |this, cx| {
@@ -237,6 +238,7 @@ impl UsageIndicator {
         // Replacing the polling task cancels its next scheduled refresh.
         self._poll = cx.spawn(async move |this, cx| {
             loop {
+                if this.update(cx, |this, _| { this.refreshing = true; }).is_err() { break; }
                 let result = executor.spawn(async { read_codex() }).await;
                 let agy = executor.spawn(async { read_antigravity() }).await;
                 if this.update(cx, |this, cx| {
@@ -279,9 +281,9 @@ impl Render for UsageIndicator {
             }).collect::<Vec<_>>().join(" | ");
             format!("AGY {groups}{}", if self.agy_error.is_some() { " (stale)" } else { "" })
         };
-        let agy_details: SharedString = format!("{}{}\\nClick to refresh",
-            self.agy_groups.iter().map(|group| format!("{}: {}", group.name, group.quotas.iter().map(Quota::detail).collect::<Vec<_>>().join(" · "))).collect::<Vec<_>>().join("\\n"),
-            self.agy_error.as_ref().map(|error| format!("\\n{error}")).unwrap_or_default()).into();
+        let agy_details: SharedString = format!("{}{}\nClick to refresh",
+            self.agy_groups.iter().map(|group| format!("{}: {}", group.name, group.quotas.iter().map(Quota::detail).collect::<Vec<_>>().join(" · "))).collect::<Vec<_>>().join("\n"),
+            self.agy_error.as_ref().map(|error| format!("\n{error}")).unwrap_or_default()).into();
         h_flex().gap_1().child(Button::new("agent-usage-quota", label)
             .label_size(LabelSize::Small)
             .tooltip(Tooltip::text(details))
