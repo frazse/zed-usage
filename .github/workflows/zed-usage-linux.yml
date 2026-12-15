@@ -11,11 +11,13 @@ concurrency:
 jobs:
   linux:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 350
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '2'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
       ZED_UPDATE_EXPLANATION: 'Update Zed Usage from its GitHub repository.'
     steps:
       - uses: actions/checkout@v4
@@ -23,17 +25,48 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
           df -h
+          free -h
       - name: Install upstream Linux dependencies
         run: script/linux
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: zed-usage-linux-x86_64
+          shared-key: zed-usage-linux-x86_64-fast-v2
           cache-on-failure: true
-      - name: Check editor
-        run: cargo check --locked -p zed --bin zed
       - name: Build Linux bundle
-        run: script/bundle-linux --skip-sentry
+        shell: bash
+        run: |
+          # The upstream bundle profile overrides individual packages, so
+          # adjust it explicitly for this resource-constrained CI runner.
+          sed -i -e 's/opt-level = 3/opt-level = 1/g' -e 's/opt-level = "z"/opt-level = 1/g' -e 's/codegen-units = 1 }/codegen-units = 16 }/g' .cargo/bundle-config.toml
+          mkdir -p "$RUNNER_TEMP/zed-build-diagnostics"
+          (
+            while true; do
+              date -u
+              df -h "$GITHUB_WORKSPACE"
+              free -h
+              ps -eo comm,rss --sort=-rss | head -n 8 || true
+              sleep 60
+            done
+          ) > >(tee "$RUNNER_TEMP/zed-build-diagnostics/resources.log") 2>&1 &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true' EXIT
+          script/bundle-linux --skip-sentry 2>&1 | tee "$RUNNER_TEMP/zed-build-diagnostics/build.log"
+      - name: Final resource diagnostics
+        if: always()
+        run: |
+          df -h
+          free -h
+          du -sh target ~/.cargo 2>/dev/null || true
+          sudo dmesg | tail -n 80 || true
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zed-usage-build-diagnostics
+          path: ${{ runner.temp }}/zed-build-diagnostics/
+          if-no-files-found: warn
+          retention-days: 7
       - name: Upload bundle
         uses: actions/upload-artifact@v4
         with:
