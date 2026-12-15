@@ -106,6 +106,11 @@ pub enum AgentDescriptionFormat {
 pub trait AgentConnection {
     fn agent_id(&self) -> AgentId;
 
+    /// Read account quotas from this existing agent connection, if supported.
+    fn account_quota(&self, _cx: &App) -> Task<Result<serde_json::Value>> {
+        Task::ready(Err(anyhow::anyhow!("Agent does not support account quota")))
+    }
+
     fn agent_display_name(&self) -> Option<&str> {
         None
     }
