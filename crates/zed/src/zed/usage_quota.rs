@@ -1,6 +1,7 @@
-//! Read-only Codex quota probe. Never starts an agent turn.
-use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+//! Read-only account quotas from Codex ACP and Antigravity. Never starts an agent turn.
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -13,19 +14,26 @@ pub struct Quota {
 }
 
 pub fn parse_limits(value: &Value) -> Vec<Quota> {
-    let limits = &value["result"]["rateLimits"];
-    ["primary", "secondary"].iter().filter_map(|key| {
-        let window = &limits[*key];
-        let used = window["usedPercent"].as_f64()?;
-        if !used.is_finite() || !(0.0..=100.0).contains(&used) {
-            return None;
-        }
-        Some(Quota {
-            minutes: window["windowDurationMins"].as_u64()?,
-            remaining: 100.0 - used,
-            resets_at: window["resetsAt"].as_u64(),
-        })
-    }).collect()
+    let Some(pools) = value["pools"].as_array() else { return Vec::new(); };
+    let Some(pool) = pools.iter().find(|pool| pool["poolId"].as_str() == Some("codex")) else {
+        return Vec::new();
+    };
+    let Some(meters) = pool["meters"].as_array() else { return Vec::new(); };
+    let mut quotas: Vec<_> = meters.iter().filter_map(|meter| {
+        let minutes = match meter["window"].as_str()? {
+            "PT5H" => 300,
+            "P7D" => 10080,
+            _ => return None,
+        };
+        let used = meter["usedPercent"].as_f64()?;
+        if !used.is_finite() || !(0.0..=100.0).contains(&used) { return None; }
+        let resets_at = meter["resetsAt"].as_str()
+            .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
+            .and_then(|time| u64::try_from(time.timestamp()).ok());
+        Some(Quota { minutes, remaining: 100.0 - used, resets_at })
+    }).collect();
+    quotas.sort_by_key(|quota| quota.minutes);
+    quotas
 }
 
 impl Quota {
@@ -53,49 +61,6 @@ impl Quota {
             None => self.label(),
         }
     }
-}
-
-pub fn read_codex() -> Result<Vec<Quota>, String> {
-    let binary = std::env::var_os("ZED_USAGE_CODEX_BIN").unwrap_or_else(|| "codex".into());
-    let mut child = Command::new(binary)
-        .arg("app-server")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn().map_err(|_| "Codex CLI unavailable".to_owned())?;
-    let result = (|| {
-        let mut input = child.stdin.take().ok_or("Missing Codex stdin")?;
-        let output = child.stdout.take().ok_or("Missing Codex stdout")?;
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(output).lines() {
-                let Ok(line) = line else { break };
-                if let Ok(value) = serde_json::from_str::<Value>(&line) {
-                    if tx.send(value).is_err() { break; }
-                }
-            }
-        });
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let wait_for = |id: u64| -> Result<Value, String> {
-            loop {
-                let value = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-                    .map_err(|_| "Codex quota request timed out or disconnected".to_owned())?;
-                if value["id"].as_u64() == Some(id) {
-                    if value.get("error").is_some() { return Err("Codex rejected quota request".to_owned()); }
-                    return Ok(value);
-                }
-            }
-        };
-        writeln!(input, "{}", json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"zed_usage","title":"Zed Usage","version":"0.1.0"}}})).map_err(|e| e.to_string())?;
-        wait_for(1)?;
-        writeln!(input, "{}", json!({"method":"initialized"})).map_err(|e| e.to_string())?;
-        writeln!(input, "{}", json!({"id":2,"method":"account/rateLimits/read"})).map_err(|e| e.to_string())?;
-        let quotas = parse_limits(&wait_for(2)?);
-        if quotas.is_empty() { Err("Codex returned no quota windows".to_owned()) } else { Ok(quotas) }
-    })();
-    let _ = child.kill();
-    let _ = child.wait();
-    result
 }
 
 #[derive(Clone, Debug)]
@@ -162,7 +127,7 @@ mod tests {
     use super::*;
     #[test]
     fn parses_windows_by_duration() {
-        let q = parse_limits(&json!({"result":{"rateLimits":{"primary":{"usedPercent":22,"windowDurationMins":300,"resetsAt":1800000000},"secondary":{"usedPercent":58,"windowDurationMins":10080}}}}));
+        let q = parse_limits(&json!({"pools":[{"poolId":"codex","meters":[{"usedPercent":22,"window":"PT5H","resetsAt":"2026-12-20T11:04:06Z"},{"usedPercent":58,"window":"P7D"}]}]}));
         assert_eq!(q[0].label(), "5h: 78%");
         assert_eq!(q[1].label(), "7d: 42%");
     }
@@ -183,15 +148,16 @@ mod tests {
     }
     #[test]
     fn missing_or_invalid_is_not_full_quota() {
-        assert!(parse_limits(&json!({"result":{"rateLimits":{"primary":{"usedPercent":101,"windowDurationMins":300},"secondary":null}}})).is_empty());
+        assert!(parse_limits(&json!({"pools":[{"poolId":"codex","meters":[{"usedPercent":101,"window":"PT5H"}]}]})).is_empty());
     }
 }
 
-use gpui::{App, Context, IntoElement, Render, SharedString, Task, Window};
+use gpui::{App, Context, IntoElement, Render, SharedString, Task, WeakEntity, Window};
 use ui::{Button, Tooltip, prelude::*};
-use workspace::{HideStatusItem, ItemHandle, StatusItemView};
+use workspace::{HideStatusItem, ItemHandle, StatusItemView, Workspace};
 
 pub struct UsageIndicator {
+    workspace: WeakEntity<Workspace>,
     quotas: Vec<Quota>,
     error: Option<String>,
     agy_groups: Vec<UsageGroup>,
@@ -201,12 +167,36 @@ pub struct UsageIndicator {
 }
 
 impl UsageIndicator {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(workspace: WeakEntity<Workspace>, cx: &mut Context<Self>) -> Self {
+        let poll = Self::poll(workspace.clone(), cx);
+        Self { workspace, quotas: Vec::new(), error: None, agy_groups: Vec::new(), agy_error: None, refreshing: true, _poll: poll }
+    }
+
+    fn poll(workspace: WeakEntity<Workspace>, cx: &mut Context<Self>) -> Task<()> {
         let executor = cx.background_executor().clone();
-        let poll = cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             loop {
                 if this.update(cx, |this, _| { this.refreshing = true; }).is_err() { break; }
-                let result = executor.spawn(async { read_codex() }).await;
+                let request = workspace.update(cx, |workspace, cx| {
+                    let panel = workspace.panel::<agent_ui::AgentPanel>(cx)?;
+                    let connections = panel.read(cx).connection_store().read(cx).active_acp_connections(cx);
+                    let codex = connections.into_iter().find(|entry| {
+                        entry.agent_id.0.to_ascii_lowercase().contains("codex")
+                    })?;
+                    Some(codex.connection.account_quota(cx))
+                }).ok().flatten();
+                let result = if let Some(request) = request {
+                    match futures::future::select(request, executor.timer(Duration::from_secs(10))).await {
+                        futures::future::Either::Left((Ok(value), _)) => {
+                            let quotas = parse_limits(&value);
+                            if quotas.is_empty() { Err("Codex ACP returned no quota windows".to_owned()) } else { Ok(quotas) }
+                        }
+                        futures::future::Either::Left((Err(error), _)) => Err(error.to_string()),
+                        futures::future::Either::Right(_) => Err("Codex ACP quota request timed out".to_owned()),
+                    }
+                } else {
+                    Err("Open a Codex ACP thread to connect".to_owned())
+                };
                 let agy = executor.spawn(async { read_antigravity() }).await;
                 if this.update(cx, |this, cx| {
                     this.apply(result);
@@ -219,14 +209,13 @@ impl UsageIndicator {
                 executor.timer(Duration::from_secs(60)).await;
                 if this.update(cx, |_, _| {}).is_err() { break; }
             }
-        });
-        Self { quotas: Vec::new(), error: None, agy_groups: Vec::new(), agy_error: None, refreshing: true, _poll: poll }
+        })
     }
 
     fn apply(&mut self, result: Result<Vec<Quota>, String>) {
         match result {
             Ok(quotas) => { self.quotas = quotas; self.error = None; }
-            Err(error) => { self.error = Some(error); }
+            Err(error) => { self.quotas.clear(); self.error = Some(error); }
         }
         self.refreshing = false;
     }
@@ -234,25 +223,7 @@ impl UsageIndicator {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.refreshing { return; }
         self.refreshing = true;
-        let executor = cx.background_executor().clone();
-        // Replacing the polling task cancels its next scheduled refresh.
-        self._poll = cx.spawn(async move |this, cx| {
-            loop {
-                if this.update(cx, |this, _| { this.refreshing = true; }).is_err() { break; }
-                let result = executor.spawn(async { read_codex() }).await;
-                let agy = executor.spawn(async { read_antigravity() }).await;
-                if this.update(cx, |this, cx| {
-                    this.apply(result);
-                    match agy {
-                        Ok(groups) => { this.agy_groups = groups; this.agy_error = None; }
-                        Err(error) => { this.agy_error = Some(error); }
-                    }
-                    cx.notify();
-                }).is_err() { break; }
-                executor.timer(Duration::from_secs(60)).await;
-                if this.update(cx, |_, _| {}).is_err() { break; }
-            }
-        });
+        self._poll = Self::poll(self.workspace.clone(), cx);
         cx.notify();
     }
 }
