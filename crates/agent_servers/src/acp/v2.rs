@@ -1348,6 +1348,16 @@ impl AcpV2Connection {
 }
 
 impl AgentConnection for AcpV2Connection {
+    fn account_quota(&self, cx: &App) -> Task<Result<serde_json::Value>> {
+        if self.initialize_response.capabilities.quota.is_none() {
+            return Task::ready(Err(anyhow!("Codex ACP adapter does not advertise quota support")));
+        }
+        let request = self.connection.send_request(acp::QuotaStatusRequest::new()).block_task();
+        cx.foreground_executor().spawn(async move {
+            Ok(serde_json::to_value(request.await?)?)
+        })
+    }
+
     fn shutdown(&self) {
         let runtime = self.runtime.borrow_mut().take();
         drop(runtime);
